@@ -1,81 +1,151 @@
-# Project-FluidSwap:v1
+# FluidSwap V1
 
-**Description:** This project will focus on building clone of Uniswap V1. Uniswap is a decentralized exchange that aims to be an alternative for CEX.
+A decentralized exchange for swapping ETH and ERC-20 tokens, built from scratch
+in Solidity and modelled on Uniswap V1.
 
+> **Not audited.** This is a learning project. Do not use it with real money.
 
+## How it works
 
-## Constant Product Market Maker
+### The constant product formula
 
-Automated Market Maker is a general term that embraces different decentralized market maker algos. A constant product market maker is a type of AMM commonly used in DEXs such as uniswap. It operates based on mathematical formula to determine the price of assets in a liquidity pool without relying on an order book.
+Each pool holds ETH and one token. Prices come from the pool's balances, with no
+order book:
 
+```
+x * y = k        x = ETH reserve, y = token reserve
+```
 
-The formula uniswap works on is: xy=k
+A swap adds to one side and takes from the other so that `k` does not fall.
+Larger trades move the price more, and no trade can empty a pool.
 
-Where:
-- x: is ether reserve
-- y: is token reserve 
-- k: is a contanst
+### Fees
 
-NOTE: Uniswap requires that k remains same no matter how much of reservers x or y are.
+Every swap pays a 1% fee, taken from the amount sold and left in the pool.
+(Uniswap V1 charges 0.3%. A larger fee makes its effect easy to see in tests.)
 
+```
+output = (input * 99 * outputReserve) / (inputReserve * 100 + input * 99)
+```
 
-### Token Contract:
-Since Uniswap v1 supports ether-token swaps. For that we need to create a ERC20 token contract.
+Example: in a pool with 10 ETH and 1000 tokens, selling 1 ETH buys about 90.08
+tokens.
 
-### Exchange Contract:
+### Liquidity providers and LP tokens
 
-**Uniswap V1 has only two contracts: Factory and Exchange**
+Anyone can deposit ETH and tokens at the pool's current ratio. They receive LP
+tokens, which are shares of the pool:
 
-* Factory contract is a registry contract that allows to create exchanges and keeps track of all deployed exchanges, allowing to  find exchange address with token address and vice-versa.
-* Whereas, Exchange Contract actually defines exchanging logic. Each pair (eth-token) is deployed as an excahnge contract and allows to exchange ether to/from only one token.
+```
+minted    = totalSupply * ethDeposited / ethReserve
+withdrawn = reserve * burned / totalSupply        (for ETH and for the token)
+```
 
+Fees stay in the pool, so each LP token becomes worth more as people trade. There
+is no fixed supply: LP tokens are minted on deposit and burned on withdrawal.
 
-# Liquidity Providers: 
+The first deposit sets the price. It also locks 1000 units of LP tokens forever,
+so the pool can never be fully emptied.
 
-Liquidity providers are users who contribute funds to a pool, enabling token swaps or other transactions within a decentralized exchange. In return for providing liquidity, they receive rewards or incentives. Without such rewards, there would be little motivation for users to lock their assets in a contract, as they would gain nothing from doing so. Therefore, it's essential to implement a system that fairly compensates liquidity providers, ensuring they are incentivized to continue supporting the platform with their funds.
+### Token to token swaps
 
-### How LPs are rewarded? 
+Every pool is paired with ETH, so swapping token A for token B takes two steps in
+one transaction: A for ETH in the first pool, then ETH for B in the second. Each
+step pays the 1% fee.
 
-The LPs, are rewarded with the fees that DEX generates for each token swap. This also seems pretty much fair: users (traders) pay for services (liquidity) provided by other people. To, ensure fair distribution, rewards are proportional to the amount of liquidity each LP contributes to the pool. For example, if an LP provides 50% of the pool’s liquidity, they will receive 50% of the accumulated fees.
+## Contracts
 
-### What are LP Tokens?
+| Contract | Purpose |
+|---|---|
+| [`Factory`](src/Factory.sol) | Creates one exchange per token and keeps the registry. No owner. |
+| [`Exchange`](src/Exchange.sol) | One ETH/token pool. Also the pool's LP token. |
+| [`Pricing`](src/libraries/Pricing.sol) | The formula above, in both directions. |
 
-LP tokens are ERC20 tokens that are issued to liquidity Providers in exchange for their liquidity. LP tokesn are treated as shares:
+### Exchange functions
 
-1. LPs deposit liquidity into the pool and receive LP tokens as proof of their contribution.
-2. The number of LP tokens issued is proportional to the share of liquidity the provider contributes to the pool's reserves.
-3. This system ensures that fees are distributed fairly among LPs based on their share of the pool.
-4. LP tokens can be redeemed at any time for the underlying liquidity plus any accumulated fees. 
+| | You choose the amount sold | You choose the amount bought |
+|---|---|---|
+| ETH to token | `ethToTokenSwapInput` | `ethToTokenSwapOutput` |
+| Token to ETH | `tokenToEthSwapInput` | `tokenToEthSwapOutput` |
+| Token to token | `tokenToTokenSwapInput` | `tokenToTokenSwapOutput` |
 
-#### How to Calculate LP Tokens When Adding Liquidity?
+- Each has a `Transfer` version (such as `ethToTokenTransferInput`) that pays
+  another address.
+- Each takes a price limit and a deadline, and reverts if either is missed.
+- The four `get...Price` functions return exactly what the matching ETH swap
+  would pay or charge.
+- `addLiquidity` and `removeLiquidity` have limits and deadlines too.
 
-Here’s what we need to think about when giving out LP tokens to liquidity providers:
+The [`IExchange`](src/interfaces/IExchange.sol) interface documents every
+parameter, event and error.
 
-* Fairness: Your share in the pool should always be correct. Even if other people add or remove liquidity, the value of your share should not change unfairly.
-* Write Operations: Another thing, we need to ensure that we cant keep on changing or storing new data on the Ethereum blockchain as transactions are very expensive on ethereum.
-* Issuing of LP tokens:
-    * If we gave out too many LP tokens (e.g., 1 billion) and kept splitting them among new providers, we’d have to keep recalculating who owns how much. This is slow and costly.
-    * If we give out too few tokens, we could run out and then have to redistribute, which is also a problem.
+## Differences from Uniswap V1
 
-So, the best solution is to have `No Fixed Supply`. Instead of giving out a set number of tokens, we will create (mint) new LP tokens every time someone adds liquidity. This way, the system can grow as much as it needs without running into token supply problems. This also helps to maintain the value of `LP tokens` because LP tokens are always tied to the real liquidity in the pool. So, as more tokens are created, the liquidity backing them also increases.
+- **Reentrancy lock.** Uniswap V1 pools were drained through ERC-777 callbacks.
+  Here every state-changing function is locked, and quotes revert mid-trade.
+- **Locked first liquidity.** Makes it unprofitable to inflate the LP token price
+  against later depositors.
+- **No plain ETH transfers.** Uniswap V1 treated them as a swap with no price
+  limit. Here they revert.
+- **Transfer-fee tokens are rejected**, because the pool would receive less than
+  it accounted for.
+- **No `tokenToExchange` functions.** Swaps only go through pools from the same
+  factory.
 
+## Known limits
 
-<H4>How to calculated the amount of minted LP-tokens when liquidity is deposited?</H4>
+- Quotes are the current pool price, which a single trade can move. **Do not use
+  them as a price oracle.**
+- If a token turns on a transfer fee after its pool exists, buyers receive less
+  than quoted. Liquidity providers can still withdraw.
+- If a token can be paused or can block addresses, it can also stop trades and
+  withdrawals in its own pool. Other pools are not affected.
+- Tokens whose balances change by themselves (rebasing tokens) change the price
+  whenever they do.
 
-Below equation shows how the amount of new LP-tokens is calculated depending on the amount of ethers deposited:
+## Getting started
 
-amountMinted=totalAmount∗ethReserve/ethDeposited
+You need [Foundry](https://book.getfoundry.sh/getting-started/installation).
 
+```bash
+git clone --recurse-submodules https://github.com/TanishqDsharma/Project-FluidSwap.git
+cd Project-FluidSwap
+forge build
+forge test
+```
 
-# ​Fees
+Other useful commands:
 
-We will collect fees for every swap that happens on the DEX. Fees will be paid in the currency of the asset that being traded. Liquidity providers get a balanced amount of ethers and tokens plus a share of accumulated fees proportional to the share of their LP-tokens.
+```bash
+FOUNDRY_PROFILE=ci forge test       # more random inputs, as run in CI
+forge coverage --ir-minimum         # test coverage
+forge fmt                           # format the code
+```
 
-* Uniswap takes 0.3% in fees from each swap. For our project we will take 1% for seeing the differeneces in amount during testing.
+### Try it locally
 
-####  What is  Factory Contract?
- 
-Factory contract serves as a registry of exchanges: Every new deployed contract is registered with a Factory.
-* Any exchange can be found by querying th registry.By having such registry exchanges can find other exchanges when user tries to swap a token for another token (and not ether).
+`LocalDemo` creates two test tokens, funds a pool for each and swaps one for the
+other. The address is Anvil's first test account.
 
+```bash
+anvil
+# in a second terminal
+forge script script/LocalDemo.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
+  --unlocked --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+```
 
+`script/Deploy.s.sol` deploys only the factory.
+
+## Tests
+
+| Folder | What it checks |
+|---|---|
+| `test/unit` | Every function, limit, event and error, with exact amounts |
+| `test/security` | Reentrancy, forced ETH, share inflation, unusual tokens, and one test for each bug found in the first version |
+| `test/fuzz` | Random pools and trades, with 18 and 6 decimal tokens: quotes match swaps and round trips never profit |
+| `test/invariant` | Random sequences of calls by several users: LP tokens never lose value to a trade, no funds get stuck, and everyone can withdraw |
+| `test/script` | The deploy and demo scripts |
+
+## License
+
+[MIT](LICENSE)
