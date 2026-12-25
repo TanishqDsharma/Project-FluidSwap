@@ -102,31 +102,84 @@ contract Exchange is IExchange, ERC20, ReentrancyGuard {
         emit RemoveLiquidity(msg.sender, ethAmount, tokenAmount);
     }
 
-    // @@eth2token
-    function ethToTokenSwapInput(uint256, uint256) external payable returns (uint256) {
-        revert NotImplemented();
+    // ---------------------------------------------------------- ETH to token
+
+    /// @inheritdoc IExchange
+    function ethToTokenSwapInput(uint256 minTokens, uint256 deadline) external payable returns (uint256 tokensBought) {
+        return _ethToTokenInput(minTokens, deadline, msg.sender);
     }
 
-    function ethToTokenTransferInput(uint256, uint256, address) external payable returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function ethToTokenTransferInput(uint256 minTokens, uint256 deadline, address recipient)
+        external
+        payable
+        returns (uint256 tokensBought)
+    {
+        return _ethToTokenInput(minTokens, deadline, recipient);
     }
 
-    function ethToTokenSwapOutput(uint256, uint256) external payable returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function ethToTokenSwapOutput(uint256 tokensBought, uint256 deadline) external payable returns (uint256 ethSold) {
+        return _ethToTokenOutput(tokensBought, deadline, msg.sender);
     }
 
-    function ethToTokenTransferOutput(uint256, uint256, address) external payable returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function ethToTokenTransferOutput(uint256 tokensBought, uint256 deadline, address recipient)
+        external
+        payable
+        returns (uint256 ethSold)
+    {
+        return _ethToTokenOutput(tokensBought, deadline, recipient);
     }
 
-    function getEthToTokenInputPrice(uint256) external view returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function getEthToTokenInputPrice(uint256 ethSold) external view nonReentrantView returns (uint256 tokensBought) {
+        if (ethSold == 0) revert ZeroAmount();
+        return Pricing.getInputPrice(ethSold, address(this).balance, _tokenReserve());
     }
 
-    function getEthToTokenOutputPrice(uint256) external view returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function getEthToTokenOutputPrice(uint256 tokensBought) external view nonReentrantView returns (uint256 ethSold) {
+        if (tokensBought == 0) revert ZeroAmount();
+        return Pricing.getOutputPrice(tokensBought, address(this).balance, _tokenReserve());
     }
-    // @@end-eth2token
+
+    function _ethToTokenInput(uint256 minTokens, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 tokensBought)
+    {
+        _checkRecipient(recipient);
+        if (msg.value == 0) revert ZeroAmount();
+
+        // The attached ETH is already in the balance, so take it out to get the reserve before the trade.
+        tokensBought = Pricing.getInputPrice(msg.value, address(this).balance - msg.value, _tokenReserve());
+        if (tokensBought == 0 || tokensBought < minTokens) revert InsufficientOutput();
+
+        IERC20(tokenAddress).safeTransfer(recipient, tokensBought);
+
+        emit TokenPurchase(msg.sender, msg.value, tokensBought);
+    }
+
+    function _ethToTokenOutput(uint256 tokensBought, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 ethSold)
+    {
+        _checkRecipient(recipient);
+        if (tokensBought == 0) revert ZeroAmount();
+
+        ethSold = Pricing.getOutputPrice(tokensBought, address(this).balance - msg.value, _tokenReserve());
+        if (ethSold > msg.value) revert ExcessiveInput();
+
+        IERC20(tokenAddress).safeTransfer(recipient, tokensBought);
+        uint256 refund = msg.value - ethSold;
+        if (refund > 0) payable(msg.sender).sendValue(refund);
+
+        emit TokenPurchase(msg.sender, ethSold, tokensBought);
+    }
 
     // @@token2eth
     function tokenToEthSwapInput(uint256, uint256, uint256) external returns (uint256) {
@@ -179,6 +232,10 @@ contract Exchange is IExchange, ERC20, ReentrancyGuard {
     // @@end-token2token
 
     // --------------------------------------------------------------- helpers
+
+    function _checkRecipient(address recipient) private view {
+        if (recipient == address(0) || recipient == address(this)) revert InvalidRecipient();
+    }
 
     function _tokenReserve() private view returns (uint256) {
         return IERC20(tokenAddress).balanceOf(address(this));
