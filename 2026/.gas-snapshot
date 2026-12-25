@@ -1,0 +1,6 @@
+Boundaries:testDuplicate() (gas: 12656)
+Boundaries:testMarketBoundaries() (gas: 2313119)
+Boundaries:testMarketConfiguration() (gas: 2405802)
+Suite:invariantAccounting() (runs: 64, calls: 2048, reverts: 1490)
+Suite:testFuzzSwap(uint64) (runs: 1000, μ: 177721, ~: 177631)
+Suite:testWorkflow() (gas: 176178)
