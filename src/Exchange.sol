@@ -20,8 +20,6 @@ contract Exchange is IExchange, ERC20, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using Address for address payable;
 
-    error NotImplemented();
-
     /// @inheritdoc IExchange
     uint256 public constant MINIMUM_LIQUIDITY = 1000;
     /// @dev Holder of the locked LP tokens. OpenZeppelin's ERC20 cannot mint to the zero address.
@@ -263,29 +261,103 @@ contract Exchange is IExchange, ERC20, ReentrancyGuard {
         emit EthPurchase(msg.sender, tokensSold, ethBought);
     }
 
-    // @@token2token
-    function tokenToTokenSwapInput(uint256, uint256, uint256, uint256, address) external returns (uint256) {
-        revert NotImplemented();
+    // -------------------------------------------------------- token to token
+
+    /// @inheritdoc IExchange
+    function tokenToTokenSwapInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address tokenOut
+    ) external returns (uint256 tokensBought) {
+        return _tokenToTokenInput(tokensSold, minTokensBought, minEthBought, deadline, msg.sender, tokenOut);
     }
 
-    function tokenToTokenTransferInput(uint256, uint256, uint256, uint256, address, address)
-        external
-        returns (uint256)
-    {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToTokenTransferInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) external returns (uint256 tokensBought) {
+        return _tokenToTokenInput(tokensSold, minTokensBought, minEthBought, deadline, recipient, tokenOut);
     }
 
-    function tokenToTokenSwapOutput(uint256, uint256, uint256, uint256, address) external returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToTokenSwapOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address tokenOut
+    ) external returns (uint256 tokensSold) {
+        return _tokenToTokenOutput(tokensBought, maxTokensSold, maxEthSold, deadline, msg.sender, tokenOut);
     }
 
-    function tokenToTokenTransferOutput(uint256, uint256, uint256, uint256, address, address)
-        external
-        returns (uint256)
-    {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToTokenTransferOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) external returns (uint256 tokensSold) {
+        return _tokenToTokenOutput(tokensBought, maxTokensSold, maxEthSold, deadline, recipient, tokenOut);
     }
-    // @@end-token2token
+
+    function _tokenToTokenInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) private nonReentrant beforeDeadline(deadline) returns (uint256 tokensBought) {
+        _checkRecipient(recipient);
+        if (tokensSold == 0) revert ZeroAmount();
+        IExchange target = _exchangeFor(tokenOut);
+
+        uint256 ethBought = Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
+        if (ethBought == 0 || ethBought < minEthBought) revert InsufficientOutput();
+
+        _pullTokens(tokensSold);
+        tokensBought = target.ethToTokenTransferInput{value: ethBought}(minTokensBought, deadline, recipient);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    function _tokenToTokenOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) private nonReentrant beforeDeadline(deadline) returns (uint256 tokensSold) {
+        _checkRecipient(recipient);
+        IExchange target = _exchangeFor(tokenOut);
+
+        // The target sets the ETH price (and rejects a zero amount); this pool then prices that ETH in tokens.
+        uint256 ethBought = target.getEthToTokenOutputPrice(tokensBought);
+        tokensSold = Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
+        if (ethBought > maxEthSold || tokensSold > maxTokensSold) revert ExcessiveInput();
+
+        _pullTokens(tokensSold);
+        target.ethToTokenTransferOutput{value: ethBought}(tokensBought, deadline, recipient);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    /// @dev Only exchanges from the same factory are trusted with this pool's ETH.
+    function _exchangeFor(address tokenOut) private view returns (IExchange) {
+        address target = IFactory(factoryAddress).getExchange(tokenOut);
+        if (target == address(0) || target == address(this)) revert InvalidExchange();
+        return IExchange(target);
+    }
 
     // --------------------------------------------------------------- helpers
 
