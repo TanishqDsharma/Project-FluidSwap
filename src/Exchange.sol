@@ -1,181 +1,378 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.18;
+pragma solidity 0.8.30;
 
-import {IERC20} from "../lib/openzeppelin-contracts/contracts/interfaces/IERC20.sol";
-import {ERC20} from "../lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {IExchange} from "./interfaces/IExchange.sol";
+import {IFactory} from "./interfaces/IFactory.sol";
+import {Pricing} from "./libraries/Pricing.sol";
 
-interface IFactory {
-  function getExchange(address _tokenAddress) external returns (address);
-}
+/// @title Exchange
+/// @author Tanishq Sharma
+/// @notice A Uniswap V1 style ETH/token pool that is also its own LP token.
+/// @dev Reserves are the live ETH and token balances, so anything sent here directly is a gift to
+///      liquidity providers. There is no `receive` function: ETH only arrives with a call that
+///      carries a price limit.
+contract Exchange is IExchange, ERC20, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+    using Address for address payable;
 
-contract Exchange is ERC20{
+    /// @inheritdoc IExchange
+    uint256 public constant MINIMUM_LIQUIDITY = 1000;
+    /// @dev Holder of the locked LP tokens. OpenZeppelin's ERC20 cannot mint to the zero address.
+    address private constant LOCKED = 0x000000000000000000000000000000000000dEaD;
 
-address public tokenAddress;
-address public factoryAddress;
+    /// @inheritdoc IExchange
+    address public immutable tokenAddress;
+    /// @inheritdoc IExchange
+    address public immutable factoryAddress;
 
-
-
-constructor(address _token) ERC20("FluidSwap:v1", "fluid"){
-    require(_token!=address(0),"Invalid Token Address");
-    tokenAddress=_token;
-    factoryAddress = msg.sender;  
-}
-
-function addLiquidity(uint256 _tokenAmount) public payable returns(uint256){
-    if(getReserve()==0){
-        IERC20 token = IERC20(tokenAddress);
-        token.transferFrom(msg.sender,address(this),_tokenAmount);
-        // Since, the pool is being intialized the amount of liqudity
-        // is equal to the amount of ETH in the pool. 
-        // Example: If the user sent 10 ETH, liquidity = 10.
-        uint256 liquidity = address(this).balance;
-        _mint(msg.sender, liquidity);
-        return liquidity;
-
-    }else{
-        uint256 ethReserve = address(this).balance - msg.value;
-        uint256 tokenReserve = getReserve();
-        // Here, tokenAmount is the amount of tokens that the user needs to provide to 
-        // maintain the same ETH-to-token ratio in the pool.
-        uint256 tokenAmount = msg.value*tokenReserve/ethReserve;
-        require(_tokenAmount >= tokenAmount, "insufficient token amount");
-        IERC20 token = IERC20(tokenAddress);
-        token.transferFrom(msg.sender, address(this), tokenAmount);  
-        //The LP tokens (liquidity) issued are proportional to the ETH the user is adding, relative to the total ETH reserve.
-        
-        uint256 liquidity = (totalSupply() * msg.value) / ethReserve;
-        _mint(msg.sender, liquidity);
-        return liquidity;
-      
+    modifier beforeDeadline(uint256 deadline) {
+        if (block.timestamp > deadline) revert Expired();
+        _;
     }
-} 
 
-function removeLiquidity(uint256 _amount) public returns(uint256,uint256){
-    require(_amount > 0, "invalid amount");
-    uint256 ethAmount = (address(this).balance * _amount) / totalSupply();
-    uint256 tokenAmount = (getReserve() * _amount) / totalSupply();
-    _burn(msg.sender, _amount);
-    payable(msg.sender).transfer(ethAmount);
-    IERC20(tokenAddress).transfer(msg.sender, tokenAmount);
+    constructor(address token) ERC20("FluidSwap V1", "FLUID-V1") {
+        tokenAddress = token;
+        factoryAddress = msg.sender;
+    }
 
-    return (ethAmount, tokenAmount);
-}
+    // ------------------------------------------------------------- liquidity
 
+    /// @inheritdoc IExchange
+    function addLiquidity(uint256 minLiquidity, uint256 maxTokens, uint256 deadline)
+        external
+        payable
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 liquidity)
+    {
+        if (msg.value == 0 || maxTokens == 0) revert ZeroAmount();
 
-// Swapping Functions
+        uint256 supply = totalSupply();
+        uint256 tokenAmount;
 
-// function ethToTokenSwap(uint256 _minTokens) public payable{
-//     // 1. Getting Token Reserve
-//     uint256 tokenReserve = getReserve();
-//     uint256 tokensBought = getAmount(msg.value,address(this).balance-msg.value,tokenReserve);
-//     require(tokensBought>=_minTokens,"Insufficient Output Amount");
-//     IERC20(tokenAddress).transfer(msg.sender,tokensBought);
+        // Checking supply, not balances, means tokens sent here early cannot block the first deposit.
+        if (supply == 0) {
+            uint256 initialLiquidity = address(this).balance;
+            if (initialLiquidity <= MINIMUM_LIQUIDITY) revert InsufficientLiquidityMinted();
 
-// }
+            liquidity = initialLiquidity - MINIMUM_LIQUIDITY;
+            tokenAmount = maxTokens;
+            _mint(LOCKED, MINIMUM_LIQUIDITY);
+        } else {
+            uint256 ethReserve = address(this).balance - msg.value;
 
-/// @notice  it takes a tokens recipient address, which gives us the flexibility of choosing who we want to send tokens to
-/// @param recipient Pass the address of the recipient
-/// @param _minTokens Pass The Minimum Amount of Tokens that should be recieved
+            liquidity = (msg.value * supply) / ethReserve;
+            tokenAmount = (msg.value * _tokenReserve()) / ethReserve + 1;
+            if (tokenAmount > maxTokens) revert ExcessiveInput();
+        }
+        if (liquidity == 0 || liquidity < minLiquidity) revert InsufficientLiquidityMinted();
 
-function ethToToken(uint256 _minTokens, address recipient) private{
-    uint256 tokenReserve = getReserve();
-    uint256 tokensBought = getAmount(msg.value,address(this).balance - msg.value,tokenReserve);
-    require(tokensBought >= _minTokens, "insufficient output amount");
-    IERC20(tokenAddress).transfer(recipient, tokensBought);
-}
+        _pullTokens(tokenAmount);
+        _mint(msg.sender, liquidity);
 
+        emit AddLiquidity(msg.sender, msg.value, tokenAmount);
+    }
 
-/// @notice Simply a wrapper for ethToToken that always passes msg.sender as a recipient.
-/// @param _minTokens Pass The Minimum Amount of Tokens that should be recieved
-function ethToTokenSwap(uint256 _minTokens) public payable {
-  ethToToken(_minTokens, msg.sender);
-}
+    /// @inheritdoc IExchange
+    function removeLiquidity(uint256 amount, uint256 minEth, uint256 minTokens, uint256 deadline)
+        external
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 ethAmount, uint256 tokenAmount)
+    {
+        if (amount == 0) revert ZeroAmount();
 
+        uint256 supply = totalSupply();
+        _burn(msg.sender, amount);
 
-/// @notice Simply a wrapper for ethToToken that always passes msg.sender as a recipient.
-/// @param _minTokens Pass The Minimum Amount of Tokens that should be recieved
-/// @param _recipient Pass the address of the recipient
+        ethAmount = (amount * address(this).balance) / supply;
+        tokenAmount = (amount * _tokenReserve()) / supply;
+        if (ethAmount < minEth || tokenAmount < minTokens) revert InsufficientOutput();
 
-function ethToTokenTransfer(uint256 _minTokens, address _recipient)   public  payable {   
-    ethToToken(_minTokens, _recipient);
-}
+        IERC20(tokenAddress).safeTransfer(msg.sender, tokenAmount);
+        payable(msg.sender).sendValue(ethAmount);
 
+        emit RemoveLiquidity(msg.sender, ethAmount, tokenAmount);
+    }
 
-function TokenToETHSwap(uint256 _tokensSold,uint256 _minEth) public payable{
-    // 1. Getting Token Reserve
-    uint256 tokenReserve = getReserve();
-    uint256 ethBought = getAmount(_tokensSold,tokenReserve,address(this).balance);
-    require(ethBought>=_minEth,"Insufficient Output Amount");
-    IERC20(tokenAddress).transferFrom(msg.sender,address(this),_tokensSold);
-    payable(msg.sender).transfer(ethBought);
+    // ---------------------------------------------------------- ETH to token
 
-}
+    /// @inheritdoc IExchange
+    function ethToTokenSwapInput(uint256 minTokens, uint256 deadline) external payable returns (uint256 tokensBought) {
+        return _ethToTokenInput(minTokens, deadline, msg.sender);
+    }
 
+    /// @inheritdoc IExchange
+    function ethToTokenTransferInput(uint256 minTokens, uint256 deadline, address recipient)
+        external
+        payable
+        returns (uint256 tokensBought)
+    {
+        return _ethToTokenInput(minTokens, deadline, recipient);
+    }
 
-/// @notice Explain to an end user what this does
-/// @dev Explain to a developer any extra details
-/// @param _tokensSold the amount of tokens to be sold
-/// @param _minTokensBought minimal amount of tokens to get in exchange,
-/// @param _tokenAddress  the address of the token to exchange sold tokens for
+    /// @inheritdoc IExchange
+    function ethToTokenSwapOutput(uint256 tokensBought, uint256 deadline) external payable returns (uint256 ethSold) {
+        return _ethToTokenOutput(tokensBought, deadline, msg.sender);
+    }
 
-function tokenToTokenSwap(
-    uint256 _tokensSold,
-    uint256 _minTokensBought,
-    address _tokenAddress
-) public{
-    address exchangeAddress = IFactory(factoryAddress).getExchange(_tokenAddress);
-    require(exchangeAddress != address(this) && exchangeAddress != address(0),"invalid exchange address");
-    uint256 tokenReserve = getReserve();
-    uint256 ethBought = getAmount(_tokensSold,tokenReserve,address(this).balance);
-    IERC20(tokenAddress).transferFrom(msg.sender,address(this),_tokensSold);
-    Exchange(exchangeAddress).ethToTokenTransfer{value: ethBought}(_minTokensBought,msg.sender);
-}
+    /// @inheritdoc IExchange
+    function ethToTokenTransferOutput(uint256 tokensBought, uint256 deadline, address recipient)
+        external
+        payable
+        returns (uint256 ethSold)
+    {
+        return _ethToTokenOutput(tokensBought, deadline, recipient);
+    }
 
-function getPrice(
-    uint256 inputReserve, 
-    uint256 outputReserve) public pure returns(uint256){
+    /// @inheritdoc IExchange
+    function getEthToTokenInputPrice(uint256 ethSold) external view nonReentrantView returns (uint256 tokensBought) {
+        if (ethSold == 0) revert ZeroAmount();
+        return Pricing.getInputPrice(ethSold, address(this).balance, _tokenReserve());
+    }
 
-        require(inputReserve>0&&outputReserve>0,"Not enough in the Reserves");
-        return (inputReserve*1000)/outputReserve;
-}
+    /// @inheritdoc IExchange
+    function getEthToTokenOutputPrice(uint256 tokensBought) external view nonReentrantView returns (uint256 ethSold) {
+        if (tokensBought == 0) revert ZeroAmount();
+        return Pricing.getOutputPrice(tokensBought, address(this).balance, _tokenReserve());
+    }
 
+    function _ethToTokenInput(uint256 minTokens, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 tokensBought)
+    {
+        _checkRecipient(recipient);
+        if (msg.value == 0) revert ZeroAmount();
 
-function getAmount(
-    uint256 inputAmount,
-    uint256 inputReserve,
-    uint256 outputReserve
-) private pure returns(uint256){
+        // The attached ETH is already in the balance, so take it out to get the reserve before the trade.
+        tokensBought = Pricing.getInputPrice(msg.value, address(this).balance - msg.value, _tokenReserve());
+        if (tokensBought == 0 || tokensBought < minTokens) revert InsufficientOutput();
 
-    require(inputReserve>0&&outputReserve>0,"Not enough in the Reserves");
+        IERC20(tokenAddress).safeTransfer(recipient, tokensBought);
 
-    uint256 inputAmountWithFee = inputAmount*99;
-    uint256 numerator = inputAmountWithFee*outputReserve;
-    uint256 denominator =  (inputReserve * 100) + inputAmountWithFee;
-    
-    return numerator/denominator;
-}
+        emit TokenPurchase(msg.sender, msg.value, tokensBought);
+    }
 
-function getTokenAmount(
-    uint256 _ethSold
-) public view returns(uint256) {
-    require(_ethSold>0,"ethSold is very small");
-    uint256 tokenReserve = getReserve();
-    return getAmount(_ethSold,tokenReserve,address(this).balance);
-}
+    function _ethToTokenOutput(uint256 tokensBought, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 ethSold)
+    {
+        _checkRecipient(recipient);
+        if (tokensBought == 0) revert ZeroAmount();
 
-function getEthAmount(
-    uint256 _tokenSold
-) public view returns(uint256){
-    require(_tokenSold>0,"tokenSold is very small");
-    uint256 tokenReserve = getReserve();
-    return getAmount(_tokenSold,tokenReserve,address(this).balance);
-}
+        ethSold = Pricing.getOutputPrice(tokensBought, address(this).balance - msg.value, _tokenReserve());
+        if (ethSold > msg.value) revert ExcessiveInput();
 
+        IERC20(tokenAddress).safeTransfer(recipient, tokensBought);
+        uint256 refund = msg.value - ethSold;
+        if (refund > 0) payable(msg.sender).sendValue(refund);
 
+        emit TokenPurchase(msg.sender, ethSold, tokensBought);
+    }
 
-function getReserve() public view returns(uint256){
-    return IERC20(tokenAddress).balanceOf(address(this));
-}
+    // ---------------------------------------------------------- token to ETH
 
+    /// @inheritdoc IExchange
+    function tokenToEthSwapInput(uint256 tokensSold, uint256 minEth, uint256 deadline)
+        external
+        returns (uint256 ethBought)
+    {
+        return _tokenToEthInput(tokensSold, minEth, deadline, msg.sender);
+    }
 
+    /// @inheritdoc IExchange
+    function tokenToEthTransferInput(uint256 tokensSold, uint256 minEth, uint256 deadline, address recipient)
+        external
+        returns (uint256 ethBought)
+    {
+        return _tokenToEthInput(tokensSold, minEth, deadline, recipient);
+    }
+
+    /// @inheritdoc IExchange
+    function tokenToEthSwapOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline)
+        external
+        returns (uint256 tokensSold)
+    {
+        return _tokenToEthOutput(ethBought, maxTokens, deadline, msg.sender);
+    }
+
+    /// @inheritdoc IExchange
+    function tokenToEthTransferOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline, address recipient)
+        external
+        returns (uint256 tokensSold)
+    {
+        return _tokenToEthOutput(ethBought, maxTokens, deadline, recipient);
+    }
+
+    /// @inheritdoc IExchange
+    function getTokenToEthInputPrice(uint256 tokensSold) external view nonReentrantView returns (uint256 ethBought) {
+        if (tokensSold == 0) revert ZeroAmount();
+        return Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
+    }
+
+    /// @inheritdoc IExchange
+    function getTokenToEthOutputPrice(uint256 ethBought) external view nonReentrantView returns (uint256 tokensSold) {
+        if (ethBought == 0) revert ZeroAmount();
+        return Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
+    }
+
+    function _tokenToEthInput(uint256 tokensSold, uint256 minEth, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 ethBought)
+    {
+        _checkRecipient(recipient);
+        if (tokensSold == 0) revert ZeroAmount();
+
+        ethBought = Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
+        if (ethBought == 0 || ethBought < minEth) revert InsufficientOutput();
+
+        _pullTokens(tokensSold);
+        payable(recipient).sendValue(ethBought);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    function _tokenToEthOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 tokensSold)
+    {
+        _checkRecipient(recipient);
+        if (ethBought == 0) revert ZeroAmount();
+
+        tokensSold = Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
+        if (tokensSold > maxTokens) revert ExcessiveInput();
+
+        _pullTokens(tokensSold);
+        payable(recipient).sendValue(ethBought);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    // -------------------------------------------------------- token to token
+
+    /// @inheritdoc IExchange
+    function tokenToTokenSwapInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address tokenOut
+    ) external returns (uint256 tokensBought) {
+        return _tokenToTokenInput(tokensSold, minTokensBought, minEthBought, deadline, msg.sender, tokenOut);
+    }
+
+    /// @inheritdoc IExchange
+    function tokenToTokenTransferInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) external returns (uint256 tokensBought) {
+        return _tokenToTokenInput(tokensSold, minTokensBought, minEthBought, deadline, recipient, tokenOut);
+    }
+
+    /// @inheritdoc IExchange
+    function tokenToTokenSwapOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address tokenOut
+    ) external returns (uint256 tokensSold) {
+        return _tokenToTokenOutput(tokensBought, maxTokensSold, maxEthSold, deadline, msg.sender, tokenOut);
+    }
+
+    /// @inheritdoc IExchange
+    function tokenToTokenTransferOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) external returns (uint256 tokensSold) {
+        return _tokenToTokenOutput(tokensBought, maxTokensSold, maxEthSold, deadline, recipient, tokenOut);
+    }
+
+    function _tokenToTokenInput(
+        uint256 tokensSold,
+        uint256 minTokensBought,
+        uint256 minEthBought,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) private nonReentrant beforeDeadline(deadline) returns (uint256 tokensBought) {
+        _checkRecipient(recipient);
+        if (tokensSold == 0) revert ZeroAmount();
+        IExchange target = _exchangeFor(tokenOut);
+
+        uint256 ethBought = Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
+        if (ethBought == 0 || ethBought < minEthBought) revert InsufficientOutput();
+
+        _pullTokens(tokensSold);
+        tokensBought = target.ethToTokenTransferInput{value: ethBought}(minTokensBought, deadline, recipient);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    function _tokenToTokenOutput(
+        uint256 tokensBought,
+        uint256 maxTokensSold,
+        uint256 maxEthSold,
+        uint256 deadline,
+        address recipient,
+        address tokenOut
+    ) private nonReentrant beforeDeadline(deadline) returns (uint256 tokensSold) {
+        _checkRecipient(recipient);
+        IExchange target = _exchangeFor(tokenOut);
+
+        // The target sets the ETH price (and rejects a zero amount); this pool then prices that ETH in tokens.
+        uint256 ethBought = target.getEthToTokenOutputPrice(tokensBought);
+        tokensSold = Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
+        if (ethBought > maxEthSold || tokensSold > maxTokensSold) revert ExcessiveInput();
+
+        _pullTokens(tokensSold);
+        target.ethToTokenTransferOutput{value: ethBought}(tokensBought, deadline, recipient);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    /// @dev Only exchanges from the same factory are trusted with this pool's ETH.
+    function _exchangeFor(address tokenOut) private view returns (IExchange) {
+        address target = IFactory(factoryAddress).getExchange(tokenOut);
+        if (target == address(0) || target == address(this)) revert InvalidExchange();
+        return IExchange(target);
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    function _checkRecipient(address recipient) private view {
+        if (recipient == address(0) || recipient == address(this)) revert InvalidRecipient();
+    }
+
+    function _tokenReserve() private view returns (uint256) {
+        return IERC20(tokenAddress).balanceOf(address(this));
+    }
+
+    /// @dev Takes tokens from the caller and checks that all of them arrived.
+    function _pullTokens(uint256 amount) private {
+        uint256 balanceBefore = _tokenReserve();
+        IERC20(tokenAddress).safeTransferFrom(msg.sender, address(this), amount);
+        if (_tokenReserve() - balanceBefore != amount) revert UnsupportedToken();
+    }
 }

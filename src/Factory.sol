@@ -1,40 +1,33 @@
-// SPDX-License-Identifier: SEE LICENSE IN LICENSE
-pragma solidity ^0.8.18;
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
 
-import "./Exchange.sol";
+import {Exchange} from "./Exchange.sol";
+import {IFactory} from "./interfaces/IFactory.sol";
 
-contract Factory{
+/// @title Factory
+/// @author Tanishq Sharma
+/// @notice Deploys and tracks one FluidSwap exchange per token. It has no owner and holds no funds.
+contract Factory is IFactory {
+    /// @inheritdoc IFactory
+    mapping(address token => address exchange) public getExchange;
+    /// @inheritdoc IFactory
+    mapping(address exchange => address token) public getToken;
+    /// @inheritdoc IFactory
+    mapping(uint256 id => address token) public getTokenWithId;
+    /// @inheritdoc IFactory
+    uint256 public tokenCount;
 
-   
-    /// @dev This mapping allows to find exchanges via their tokens 
-    mapping(address=>address) public tokenToExchange;
+    /// @inheritdoc IFactory
+    function createExchange(address token) external returns (address exchange) {
+        if (token.code.length == 0) revert InvalidToken();
+        if (getExchange[token] != address(0)) revert ExchangeExists();
 
-    /// @notice This function allows users to create and deploy an exchange
-    /// @param _tokenAddress Simply takes a tokenAddress  
-    
-    function createExchange(address _tokenAddress) public returns(address){
+        exchange = address(new Exchange(token));
 
-        // First check, ensures the tokenAddress is not a zero Address.
-        require(_tokenAddress!=address(0),"Please Provide a valid token Address");
-        
-        // Second check, ensures the tokenAddress hasn't already been added to the registry. NOTE: The idea of not having multiple
-        // exchanges for same token is because we don’t want liquidity to be scattered across multiple exchanges.It should better 
-        // be concentrated on one exchange to reduce slippage and provide better exchange rates.
-        require(tokenToExchange[_tokenAddress]==address(0),"Exchange Already Exists!");
+        getExchange[token] = exchange;
+        getToken[exchange] = token;
+        getTokenWithId[++tokenCount] = token;
 
-        Exchange exchange = new Exchange(_tokenAddress);
-
-        // Saving the exchange address to the registry
-        tokenToExchange[_tokenAddress] = address(exchange);
+        emit NewExchange(token, exchange);
     }
-
-    /// @notice This function will allows to query the registry to get back the Exchange
-    /// @param _tokenAddress Pass the tokenAddress to get corrosponding the Exchange address
-
-    function getExchange(address _tokenAddress) public returns(address) {
-        return tokenToExchange[_tokenAddress];
-    }
-
-    
-
 }
