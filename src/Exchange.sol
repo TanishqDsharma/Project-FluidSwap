@@ -181,31 +181,87 @@ contract Exchange is IExchange, ERC20, ReentrancyGuard {
         emit TokenPurchase(msg.sender, ethSold, tokensBought);
     }
 
-    // @@token2eth
-    function tokenToEthSwapInput(uint256, uint256, uint256) external returns (uint256) {
-        revert NotImplemented();
+    // ---------------------------------------------------------- token to ETH
+
+    /// @inheritdoc IExchange
+    function tokenToEthSwapInput(uint256 tokensSold, uint256 minEth, uint256 deadline)
+        external
+        returns (uint256 ethBought)
+    {
+        return _tokenToEthInput(tokensSold, minEth, deadline, msg.sender);
     }
 
-    function tokenToEthTransferInput(uint256, uint256, uint256, address) external returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToEthTransferInput(uint256 tokensSold, uint256 minEth, uint256 deadline, address recipient)
+        external
+        returns (uint256 ethBought)
+    {
+        return _tokenToEthInput(tokensSold, minEth, deadline, recipient);
     }
 
-    function tokenToEthSwapOutput(uint256, uint256, uint256) external returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToEthSwapOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline)
+        external
+        returns (uint256 tokensSold)
+    {
+        return _tokenToEthOutput(ethBought, maxTokens, deadline, msg.sender);
     }
 
-    function tokenToEthTransferOutput(uint256, uint256, uint256, address) external returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function tokenToEthTransferOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline, address recipient)
+        external
+        returns (uint256 tokensSold)
+    {
+        return _tokenToEthOutput(ethBought, maxTokens, deadline, recipient);
     }
 
-    function getTokenToEthInputPrice(uint256) external view returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function getTokenToEthInputPrice(uint256 tokensSold) external view nonReentrantView returns (uint256 ethBought) {
+        if (tokensSold == 0) revert ZeroAmount();
+        return Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
     }
 
-    function getTokenToEthOutputPrice(uint256) external view returns (uint256) {
-        revert NotImplemented();
+    /// @inheritdoc IExchange
+    function getTokenToEthOutputPrice(uint256 ethBought) external view nonReentrantView returns (uint256 tokensSold) {
+        if (ethBought == 0) revert ZeroAmount();
+        return Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
     }
-    // @@end-token2eth
+
+    function _tokenToEthInput(uint256 tokensSold, uint256 minEth, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 ethBought)
+    {
+        _checkRecipient(recipient);
+        if (tokensSold == 0) revert ZeroAmount();
+
+        ethBought = Pricing.getInputPrice(tokensSold, _tokenReserve(), address(this).balance);
+        if (ethBought == 0 || ethBought < minEth) revert InsufficientOutput();
+
+        _pullTokens(tokensSold);
+        payable(recipient).sendValue(ethBought);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
+
+    function _tokenToEthOutput(uint256 ethBought, uint256 maxTokens, uint256 deadline, address recipient)
+        private
+        nonReentrant
+        beforeDeadline(deadline)
+        returns (uint256 tokensSold)
+    {
+        _checkRecipient(recipient);
+        if (ethBought == 0) revert ZeroAmount();
+
+        tokensSold = Pricing.getOutputPrice(ethBought, _tokenReserve(), address(this).balance);
+        if (tokensSold > maxTokens) revert ExcessiveInput();
+
+        _pullTokens(tokensSold);
+        payable(recipient).sendValue(ethBought);
+
+        emit EthPurchase(msg.sender, tokensSold, ethBought);
+    }
 
     // @@token2token
     function tokenToTokenSwapInput(uint256, uint256, uint256, uint256, address) external returns (uint256) {
