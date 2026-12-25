@@ -25,3 +25,7 @@ runs = 5000
 runs = 256
 depth = 128
 fail_on_revert = true
+
+[lint]
+# Public immutables keep their Uniswap V1 names (tokenAddress, factoryAddress).
+exclude_lints = ["screaming-snake-case-immutable", "mixed-case-function", "unsafe-typecast"]
